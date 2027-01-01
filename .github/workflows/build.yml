@@ -1,0 +1,50 @@
+name: Build AymanMaps APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '17'}
+      - name: Unzip source
+        run: unzip -q AymanMaps-source.zip
+      - name: Get NDK r10e and Android SDK parts
+        run: |
+          curl -fsSLO https://dl.google.com/android/repository/android-ndk-r10e-linux-x86_64.zip
+          unzip -q android-ndk-r10e-linux-x86_64.zip -d "$RUNNER_TEMP"
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-22" "build-tools;34.0.0" >/dev/null
+      - name: Build native libraries
+        working-directory: waze-android/android/java
+        run: |
+          set -o pipefail
+          "$RUNNER_TEMP/android-ndk-r10e/ndk-build" NDK_DEBUG=0 -k -j4 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+      - name: Build APK
+        working-directory: waze-android/android/java
+        run: |
+          set -eo pipefail
+          exec > >(tee -a "$GITHUB_WORKSPACE/build.log") 2>&1
+          BT="$ANDROID_HOME/build-tools/34.0.0"
+          JAR="$ANDROID_HOME/platforms/android-22/android.jar"
+          CP=$(ls libs/*.jar | paste -sd:)
+          mkdir -p out/gen out/classes out/dex
+          "$BT/aapt" package -f -m -J out/gen -M AndroidManifest.xml -S res -I "$JAR"
+          javac -encoding ISO-8859-1 -source 8 -target 8 -bootclasspath "$JAR" -classpath "$CP" -d out/classes $(find src out/gen -name '*.java')
+          "$BT/d8" --min-api 9 --lib "$JAR" --output out/dex $(find out/classes -name '*.class') libs/*.jar
+          "$BT/aapt" package -f -M AndroidManifest.xml -S res -I "$JAR" -F out/unaligned.apk
+          for abi in armeabi armeabi-v7a; do
+            mkdir -p out/apk/lib/$abi
+            cp libs/$abi/*.so ../external/*.so out/apk/lib/$abi/
+          done
+          cp out/dex/classes.dex out/apk/
+          (cd out/apk && zip -qr ../unaligned.apk .)
+          "$BT/zipalign" -f 4 out/unaligned.apk out/aligned.apk
+          keytool -genkeypair -keystore out/debug.jks -storepass android -keypass android -alias debug -keyalg RSA -validity 10000 -dname CN=AymanMaps
+          "$BT/apksigner" sign --ks out/debug.jks --ks-pass pass:android --out "$GITHUB_WORKSPACE/AymanMaps.apk" out/aligned.apk
+      - uses: actions/upload-artifact@v4
+        with: {name: AymanMaps-apk, path: AymanMaps.apk, if-no-files-found: ignore}
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with: {name: build-log, path: build.log}
